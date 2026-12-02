@@ -1,4 +1,4 @@
-config.env
+.env
 *.log
 *.logs
 __pycache__/
