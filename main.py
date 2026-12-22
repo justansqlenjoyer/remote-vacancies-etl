@@ -5,6 +5,7 @@ from numpy import nan
 from sqlalchemy import create_engine, text
 import os
 from dotenv import load_dotenv
+from pathlib import Path
 
 load_dotenv("config.env")
 
@@ -16,6 +17,14 @@ logging.basicConfig(
         logging.StreamHandler()
     ]
 )
+
+
+def run_sql_file(engine, filename):
+    sql_path = Path(__file__).resolve().parent / "sql" / filename
+    sql = sql_path.read_text(encoding="utf-8")
+    with engine.begin() as conn:
+        conn.execute(text(sql))
+    logging.info(f"Выполнен SQL-файл: {filename}")
 
 
 def extract_vacancies():
@@ -57,13 +66,15 @@ def transform_vacancies(raw_vacancies, rates):
     keywords = ("data", "python", "sql", "engineer", "analyst")
     df = df[df["position"].str.lower().str.contains("|".join(keywords), na=False)]
 
-    df["salary_min"] = df["salary_min"].replace(0, nan)
-    df["salary_max"] = df["salary_max"].replace(0, nan)
+    df["id"] = pd.to_numeric(df["id"])
+    df["salary_min"] = pd.to_numeric(df["salary_min"]).replace(0, nan)
+    df["salary_max"] = pd.to_numeric(df["salary_max"]).replace(0, nan)
 
     df["salary_avg_usd"] = ((df["salary_min"] + df["salary_max"]) / 2).round(2)
     df["salary_avg_byn"] = (df["salary_avg_usd"] * rates["USD"]).round(2)
 
-    df["published_at"] = pd.to_datetime(df["date"]).dt.date
+    df["published_at"] = pd.to_datetime(df["date"], utc=True)
+
     df["tags"] = df["tags"].apply(lambda x: ", ".join(x) if isinstance(x, list) else "")
 
     final_cols = ["id", "position", "company", "tags", "salary_avg_byn", "published_at"]
@@ -74,43 +85,36 @@ def transform_vacancies(raw_vacancies, rates):
 
 
 def load_to_db(df):
-    engine = create_engine(os.getenv("DB_URL"))
-    with engine.begin() as conn:
-        conn.execute(text("DROP TABLE IF EXISTS remote_vacancies CASCADE;"))
+    min_vacancies = 15
+    if len(df) < min_vacancies:
+        raise ValueError(f"Подозрительно мало вакансий: {len(df)} (порог {min_vacancies})")
 
-    df.to_sql("remote_vacancies", con=engine, if_exists="replace", index=False)
-    logging.info(f"Загружено {len(df)} строк в таблицу 'remote_vacancies'")
-    
-    with engine.begin() as conn:
-        conn.execute(text(
-        """
-        CREATE OR REPLACE VIEW company_stats_v AS 
-        SELECT company, COUNT(*) AS vacancies_count,
-        ROUND(CAST(AVG(salary_avg_byn) AS numeric), 2) AS company_avg_salary
-        FROM remote_vacancies
-        GROUP BY company
-        ORDER BY vacancies_count DESC;
-        """))
-        conn.execute(text(
-        """
-        CREATE OR REPLACE VIEW stack_demand_v AS
-        SELECT
-            CASE
-                WHEN LOWER(tags) LIKE '%python%' THEN 'Python'
-                WHEN LOWER(tags) LIKE '%sql%' THEN 'SQL'
-                WHEN LOWER(tags) LIKE '%devops%' THEN 'DevOps'
-                WHEN LOWER(tags) LIKE '%ai%' OR LOWER(tags) LIKE '%ml%' THEN 'AI / ML'
-                ELSE 'Other IT'
-            END AS tech_stack,
-            COUNT(*) AS vacancies_count,
-            ROUND(CAST(AVG(salary_avg_byn) AS numeric), 2) AS stack_avg_salary
-        FROM remote_vacancies
-        GROUP BY tech_stack
-        ORDER BY vacancies_count DESC;
-        """))
+    engine = create_engine(os.getenv("DB_URL"))
+    try:
+        run_sql_file(engine, "01_init_dwh.sql")
+
+        with engine.begin() as conn:
+            conn.execute(text("TRUNCATE TABLE raw.vacancies;"))
+            df.to_sql(
+                name="vacancies",
+                schema="raw",
+                con=conn,
+                if_exists="append",
+                index=False,
+            )
+
+        run_sql_file(engine, "02_load_core.sql")
+        run_sql_file(engine, "03_marts.sql")
+        logging.info(f"Загружено {len(df)} строк в DWH (raw -> core -> mart)")
+    finally:
+        engine.dispose()
 
 if __name__ == "__main__":
-    raw_vacancies = extract_vacancies()
-    rates = extract_rates()
-    clean_df = transform_vacancies(raw_vacancies, rates)
-    load_to_db(clean_df)
+    try:
+        raw_vacancies = extract_vacancies()
+        rates = extract_rates()
+        clean_df = transform_vacancies(raw_vacancies, rates)
+        load_to_db(clean_df)
+    except Exception as e:
+        logging.error(f"Пайплайн упал: {e}", exc_info=True)
+        raise
